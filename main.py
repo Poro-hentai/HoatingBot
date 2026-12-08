@@ -33,7 +33,14 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from bson.json_util import dumps as bson_dumps
-from pymongo import MongoClient, ReturnDocument
+from pymongo import MongoClient, ReturnDocument, UpdateOne
+
+try:
+    import requests as _requests
+    from requests.adapters import HTTPAdapter as _HTTPAdapter
+except ImportError:
+    _requests = None
+    _HTTPAdapter = None
 
 # ═══════════════════════════════════════════════════════════════
 # CONFIGURATION & LOGGING
@@ -102,7 +109,14 @@ captcha_challenges = {}
 verified_users = set()
 BOT_USERNAME = "your_bot"
 WORKERS = ThreadPoolExecutor(max_workers=20, thread_name_prefix="bot-worker")
+FAST_WORKERS = ThreadPoolExecutor(max_workers=12, thread_name_prefix="fast-ui")
 WORK_DISPATCH_SLOTS = threading.BoundedSemaphore(MAX_QUEUED_WORK)
+_tg_local = threading.local()
+_cache_lock = threading.Lock()
+_cfg_cache = {"data": None, "expires": 0.0}
+_admin_cache = {}
+_channels_cache = {"data": None, "expires": 0.0}
+_membership_cache = {}
 EXTRACTION_SLOTS = threading.BoundedSemaphore(4)
 VIEWER_SLOTS = threading.BoundedSemaphore(12)
 LIMIT_LOCK = threading.Lock()
@@ -185,13 +199,58 @@ def submit_user_work(function, payload):
 
     return submit_work(run_serialized)
 
+def submit_fast_work(function, *args):
+    """Run UI/button callbacks on a dedicated fast pool so scans never block UI."""
+    try:
+        FAST_WORKERS.submit(function, *args)
+        return True
+    except Exception:
+        return submit_work(function, *args)
+
+def submit_fast_user_work(function, payload):
+    """Run /start and quick commands immediately on FAST_WORKERS."""
+    if isinstance(payload, dict) and payload.get("from"):
+        uid = payload["from"].get("id")
+    else:
+        uid = None
+    if not uid:
+        return submit_fast_work(function, payload)
+    with LIMIT_LOCK:
+        lock = user_update_locks.setdefault(uid, threading.RLock())
+
+    def run_serialized():
+        with lock:
+            function(payload)
+
+    return submit_fast_work(run_serialized)
+
 # ═══════════════════════════════════════════════════════════════
 # TELEGRAM API WRAPPERS
 # ═══════════════════════════════════════════════════════════════
+def _get_tg_session():
+    sess = getattr(_tg_local, "session", None)
+    if sess is None and _requests is not None:
+        sess = _requests.Session()
+        if _HTTPAdapter is not None:
+            adapter = _HTTPAdapter(pool_connections=16, pool_maxsize=32)
+            sess.mount("https://", adapter)
+            sess.mount("http://", adapter)
+        sess.headers.update({"Content-Type": "application/json"})
+        _tg_local.session = sess
+    return sess
+
 def tg(method, payload=None, timeout=35):
     if not API: raise RuntimeError("TELEGRAM_BOT_TOKEN is not configured")
-    req = Request(f"{API}/{method}", data=json.dumps(payload or {}).encode(), headers={"Content-Type": "application/json"})
-    with urlopen(req, timeout=timeout) as response: result = json.loads(response.read().decode())
+    url = f"{API}/{method}"
+    sess = _get_tg_session()
+    if sess is not None:
+        resp = sess.post(url, json=payload or {}, timeout=timeout)
+        if not resp.ok:
+            raise HTTPError(url, resp.status_code, resp.reason, resp.headers, io.BytesIO(resp.content))
+        result = resp.json()
+    else:
+        req = Request(url, data=json.dumps(payload or {}).encode(), headers={"Content-Type": "application/json"})
+        with urlopen(req, timeout=timeout) as response: result = json.loads(response.read().decode())
     if not result.get("ok"): raise RuntimeError(result.get("description", f"{method} failed"))
     return result.get("result")
 
@@ -378,21 +437,71 @@ def fallback_user(uid, user=None):
         record["username"] = user.get("username", record.get("username", ""))
     return record
 
+def invalidate_cfg_cache():
+    with _cache_lock:
+        _cfg_cache["expires"] = 0.0
+
+def invalidate_admin_cache(uid=None):
+    with _cache_lock:
+        if uid is None:
+            _admin_cache.clear()
+        else:
+            _admin_cache.pop(uid, None)
+
+def invalidate_channels_cache():
+    with _cache_lock:
+        _channels_cache["expires"] = 0.0
+        _membership_cache.clear()
+
 def cfg():
-    return settings.find_one({"_id": "config"}) or {} if settings is not None else fallback_settings
+    if settings is None:
+        return fallback_settings
+    now_m = time.monotonic()
+    with _cache_lock:
+        if _cfg_cache["data"] is not None and now_m < _cfg_cache["expires"]:
+            return _cfg_cache["data"]
+    data = settings.find_one({"_id": "config"}) or {}
+    with _cache_lock:
+        _cfg_cache["data"] = data
+        _cfg_cache["expires"] = now_m + 15.0
+    return data
 
 def is_admin(uid):
     if uid in ADMIN_IDS or uid in fallback_admins:
         return True
-    return admins is not None and admins.count_documents({"user_id": uid}, limit=1) > 0
+    if admins is None:
+        return False
+    now_m = time.monotonic()
+    with _cache_lock:
+        cached = _admin_cache.get(uid)
+        if cached is not None and now_m < cached[1]:
+            return cached[0]
+    res = admins.count_documents({"user_id": uid}, limit=1) > 0
+    with _cache_lock:
+        if len(_admin_cache) > 5000:
+            _admin_cache.clear()
+        _admin_cache[uid] = (res, now_m + 60.0)
+    return res
 
 def ensure_user(user):
     uid = int(user["id"])
     if users is not None:
-        users.update_one({"user_id": uid}, {"$set": {"first_name": user.get("first_name", ""), "username": user.get("username", "")},
-            "$setOnInsert": {"user_id": uid, "diamonds": 0, "referrals": 0, "extracts": 0, "apk_extracts": 0, "web_extracts": 0,
-                             "welcome_awarded": False, "referral_rewarded": False, "created_at": now()}}, upsert=True)
-        return users.find_one({"user_id": uid}) or {}
+        doc = users.find_one_and_update(
+            {"user_id": uid},
+            {
+                "$set": {"first_name": user.get("first_name", ""), "username": user.get("username", "")},
+                "$setOnInsert": {
+                    "user_id": uid, "diamonds": 0, "referrals": 0, "extracts": 0,
+                    "apk_extracts": 0, "web_extracts": 0,
+                    "welcome_awarded": False, "referral_rewarded": False, "created_at": now(),
+                },
+            },
+            upsert=True,
+            return_document=ReturnDocument.AFTER,
+        ) or {}
+        if doc.get("verified"):
+            verified_users.add(uid)
+        return doc
     return fallback_user(uid, user)
 
 def is_banned(uid):
@@ -473,11 +582,27 @@ def get_captcha(uid):
     return captcha_challenges.get(uid, {})
 
 def is_verified(uid):
+    if uid in verified_users:
+        return True
     if users is not None:
-        return bool((users.find_one({"user_id": uid}) or {}).get("verified"))
-    return uid in verified_users or bool(fallback_user(uid).get("verified"))
+        ok = bool((users.find_one({"user_id": uid}, {"verified": 1}) or {}).get("verified"))
+        if ok:
+            verified_users.add(uid)
+        return ok
+    return bool(fallback_user(uid).get("verified"))
 
-def channels_list(): return list(channels.find().sort("created_at", 1)) if channels is not None else list(fallback_channels)
+def channels_list():
+    if channels is None:
+        return list(fallback_channels)
+    now_m = time.monotonic()
+    with _cache_lock:
+        if _channels_cache["data"] is not None and now_m < _channels_cache["expires"]:
+            return _channels_cache["data"]
+    data = list(channels.find().sort("created_at", 1))
+    with _cache_lock:
+        _channels_cache["data"] = data
+        _channels_cache["expires"] = now_m + 30.0
+    return data
 
 def channel_member_status(channel, uid):
     try:
@@ -520,13 +645,25 @@ def sub_prompt(chat, message_id=None, unjoined=None):
         text += "\n\nAdmin must configure a public username or invite link for these private channels/groups."
     return edit(chat, message_id, text, kb(rows)) if message_id else send(chat, text, kb(rows))
 
-def require_membership(chat, uid, message_id=None):
+def require_membership(chat, uid, message_id=None, use_cache=True):
     """Return False and show the join screen when a non-admin has left."""
     if is_admin(uid):
         return True
+    now_m = time.monotonic()
+    if use_cache:
+        with _cache_lock:
+            exp = _membership_cache.get(uid, 0.0)
+        if now_m < exp:
+            return True
     unjoined = unjoined_channels(uid)
     if not unjoined:
+        with _cache_lock:
+            if len(_membership_cache) > 5000:
+                _membership_cache.clear()
+            _membership_cache[uid] = now_m + 90.0
         return True
+    with _cache_lock:
+        _membership_cache.pop(uid, None)
     cancel_extract_timeout(uid)
     session(uid)
     sub_prompt(chat, message_id, unjoined)
@@ -932,23 +1069,48 @@ def download(file_id):
 
 def save_extract(uid, urls, source):
     urls = clean_firebase_url_list(urls)
+    if not urls:
+        return []
     new_urls = []
-    if firebase is not None:
-        for url in urls:
-            result = firebase.update_one({"url": url}, {"$setOnInsert": {"url": url, "first_user_id": uid, "first_seen": now(), "source": source}}, upsert=True)
-            if result.upserted_id:
-                new_urls.append(url)
-            events.insert_one({"type": "extract", "user_id": uid, "url": url, "source": source, "created_at": now()})
-        users.update_one({"user_id": uid}, {"$inc": {"extracts": len(urls), f"{source}_extracts": 1}})
+    ts = now()
+    if firebase is not None and events is not None:
+        try:
+            existing = set()
+            for i in range(0, len(urls), 2000):
+                chunk = urls[i:i + 2000]
+                existing.update(doc["url"] for doc in firebase.find({"url": {"$in": chunk}}, {"url": 1}))
+            new_urls = [u for u in urls if u not in existing]
+            ops = [
+                UpdateOne(
+                    {"url": url},
+                    {"$setOnInsert": {"url": url, "first_user_id": uid, "first_seen": ts, "source": source}},
+                    upsert=True,
+                )
+                for url in urls
+            ]
+            for i in range(0, len(ops), 500):
+                firebase.bulk_write(ops[i:i + 500], ordered=False)
+            event_docs = [
+                {"type": "extract", "user_id": uid, "url": url, "source": source, "created_at": ts}
+                for url in urls
+            ]
+            for i in range(0, len(event_docs), 500):
+                events.insert_many(event_docs[i:i + 500], ordered=False)
+            if users is not None:
+                users.update_one({"user_id": uid}, {"$inc": {"extracts": len(urls), f"{source}_extracts": 1}})
+        except Exception:
+            LOG.exception("save_extract bulk write failed")
     else:
         user = fallback_user(uid)
         for url in urls:
             if url not in fallback_firebase:
-                fallback_firebase[url] = {"url": url, "first_user_id": uid, "first_seen": now(), "source": source}
+                fallback_firebase[url] = {"url": url, "first_user_id": uid, "first_seen": ts, "source": source}
                 new_urls.append(url)
-            fallback_events.append({"type": "extract", "user_id": uid, "url": url, "source": source, "created_at": now()})
-        user["extracts"] += len(urls)
-        user[f"{source}_extracts"] += 1
+            fallback_events.append({"type": "extract", "user_id": uid, "url": url, "source": source, "created_at": ts})
+        if len(fallback_events) > 50000:
+            del fallback_events[:len(fallback_events) - 50000]
+        user["extracts"] = user.get("extracts", 0) + len(urls)
+        user[f"{source}_extracts"] = user.get(f"{source}_extracts", 0) + 1
     return new_urls
 
 def update_balance(uid, amount):
@@ -1161,6 +1323,54 @@ def send_extraction_txt(chat, title, urls):
     finally:
         if result_path:
             result_path.unlink(missing_ok=True)
+
+def send_fresh_firebase_txt(chat, urls):
+    temp_dir = tempfile.gettempdir()
+    filepath = Path(temp_dir) / f"Fresh_Firebase_{int(time.time())}.txt"
+    try:
+        content = "\n".join(urls)
+        filepath.write_text(content, encoding="utf-8")
+        caption = (
+            f"✨ <b>Fresh Firebase Found ({len(urls):,})</b>\n\n"
+            f"📁 <b>File Type:</b> Ye <b>Fresh Firebase</b> ki TXT file hai (jinme live online devices hain).\n"
+            f"🟢 Total Fresh Firebase: <b>{len(urls):,}</b>"
+        )
+        send_document(chat, filepath, caption=caption)
+        return True
+    except Exception as exc:
+        LOG.exception("Failed to send fresh firebase txt")
+        send(chat, f"❌ Fresh Firebase file send karne me error: <code>{esc(str(exc)[:200])}</code>")
+        return False
+    finally:
+        if filepath.exists():
+            try:
+                filepath.unlink()
+            except Exception:
+                pass
+
+def send_zero_online_firebase_txt(chat, urls):
+    temp_dir = tempfile.gettempdir()
+    filepath = Path(temp_dir) / f"Active_0_Online_Firebase_{int(time.time())}.txt"
+    try:
+        content = "\n".join(urls)
+        filepath.write_text(content, encoding="utf-8")
+        caption = (
+            f"🟡 <b>Active But 0 Online Firebase ({len(urls):,})</b>\n\n"
+            f"📁 <b>File Type:</b> Ye <b>Active But 0 Online</b> ki TXT file hai (Firebase active hai par abhi 0 devices online hain).\n"
+            f"🟡 Total Active (0 Online): <b>{len(urls):,}</b>"
+        )
+        send_document(chat, filepath, caption=caption)
+        return True
+    except Exception as exc:
+        LOG.exception("Failed to send zero online firebase txt")
+        send(chat, f"❌ 0-Online file send karne me error: <code>{esc(str(exc)[:200])}</code>")
+        return False
+    finally:
+        if filepath.exists():
+            try:
+                filepath.unlink()
+            except Exception:
+                pass
 
 def send_active_firebase_txt(chat, urls):
     temp_dir = tempfile.gettempdir()
@@ -1749,6 +1959,17 @@ def process_firebase_view(message):
         tot_h, tot_m = divmod(tot_m, 60)
         tot_elapsed_str = f"{tot_h:02d}:{tot_m:02d}:{tot_s:02d}" if tot_h > 0 else f"{tot_m:02d}:{tot_s:02d}"
 
+        fresh_records = sorted(
+            [r for r in active_results if (len(r) > 2 and isinstance(r[2], int) and r[2] > 0)],
+            key=lambda r: r[2],
+            reverse=True,
+        )
+        zero_online_records = [
+            r for r in active_results if not (len(r) > 2 and isinstance(r[2], int) and r[2] > 0)
+        ]
+        fresh_urls = list(dict.fromkeys(r[0] for r in fresh_records))
+        zero_online_urls = list(dict.fromkeys(r[0] for r in zero_online_records))
+
         if cancel_event.is_set():
             if total > 10:
                 stopped_msg = (
@@ -1757,7 +1978,8 @@ def process_firebase_view(message):
                     f"📊 <b>Partial Progress Summary:</b>\n"
                     f"├ 📋 <b>Total Checked:</b> <code>{checked_count:,} / {total:,}</code>\n"
                     + (f"├ 🧹 <b>Duplicates Filtered:</b> <code>{dup_count:,}</code>\n" if dup_count > 0 else "")
-                    + f"├ 🟢 <b>Active / Working:</b> <code>{len(active_results):,}</code>\n"
+                    + f"├ ✨ <b>Fresh Firebase (Online):</b> <code>{len(fresh_urls):,}</code>\n"
+                    f"├ 🟡 <b>Active (0 Online):</b> <code>{len(zero_online_urls):,}</code>\n"
                     f"├ ⚠️ <b>Auth Protected:</b> <code>{len(protected_results):,}</code>\n"
                     f"├ 🔴 <b>Dead / Deactive:</b> <code>{inactive_count:,}</code>\n"
                     f"├ ⏱️ <b>Time Elapsed:</b> <code>{tot_elapsed_str}</code>\n"
@@ -1773,9 +1995,22 @@ def process_firebase_view(message):
                 else:
                     send(chat, stopped_msg)
 
-                if active_results:
-                    active_urls = list(dict.fromkeys(record[0] for record in active_results))
-                    send_active_firebase_txt(chat, active_urls)
+                if len(fresh_urls) > 10:
+                    send_fresh_firebase_txt(chat, fresh_urls)
+                elif fresh_records:
+                    for idx_f, rec in enumerate(fresh_records, 1):
+                        t_dev = rec[1] if len(rec) > 1 and isinstance(rec[1], int) else 0
+                        on_dev = rec[2] if len(rec) > 2 and isinstance(rec[2], int) else 0
+                        off_dev = rec[3] if len(rec) > 3 and isinstance(rec[3], int) else 0
+                        send(chat, (
+                            f"✨ <b>Fresh Firebase ({idx_f}/{len(fresh_records)})</b>\n"
+                            f"━━━━━━━━━━━━━━━━━━━\n"
+                            f"🔗 <code>{esc(rec[0])}</code>\n"
+                            f"📌 Status: ✨ <b>FRESH FIREBASE</b>\n"
+                            f"📊 Total Devices: <b>{t_dev}</b> | 🟢 Online: <b>{on_dev}</b> | 🔴 Offline: <b>{off_dev}</b>"
+                        ))
+                if zero_online_urls:
+                    send_zero_online_firebase_txt(chat, zero_online_urls)
             else:
                 if progress_mid:
                     try:
@@ -1795,14 +2030,15 @@ def process_firebase_view(message):
                 f"📊 <b>Final Performance Summary:</b>\n"
                 f"├ 📋 <b>Total Checked:</b> <code>{total:,}</code>\n"
                 + (f"├ 🧹 <b>Duplicates Filtered:</b> <code>{dup_count:,}</code>\n" if dup_count > 0 else "")
-                + f"├ 🟢 <b>Active / Working:</b> <code>{len(active_results):,}</code>\n"
+                + f"├ ✨ <b>Fresh Firebase (Online):</b> <code>{len(fresh_urls):,}</code>\n"
+                f"├ 🟡 <b>Active (0 Online):</b> <code>{len(zero_online_urls):,}</code>\n"
                 f"├ ⚠️ <b>Auth Protected:</b> <code>{len(protected_results):,}</code>\n"
                 f"├ 🔴 <b>Dead / Deactive:</b> <code>{inactive_count:,}</code>\n"
                 f"├ ⏱️ <b>Total Time:</b> <code>{tot_elapsed_str}</code>\n"
                 f"├ 🚀 <b>Average Speed:</b> <code>{int(avg_rate)} URLs/sec</code>\n"
                 f"└ 💎 <b>Diamonds Used:</b> <code>{format_diamonds(cost)}</code>\n"
                 f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"📁 <i>Active Firebase result file is delivered below.</i>"
+                f"📁 <i>Result files niche deliver kiye ja rahe hain.</i>"
             )
             if progress_mid:
                 try:
@@ -1812,10 +2048,25 @@ def process_firebase_view(message):
             else:
                 send(chat, summary_msg)
 
-            # Deliver Active Firebase TXT file
+            # Deliver Fresh Firebase & 0-Online Firebase separately
             if active_results:
                 active_urls = list(dict.fromkeys(record[0] for record in active_results))
-                send_active_firebase_txt(chat, active_urls)
+                if len(fresh_urls) > 10:
+                    send_fresh_firebase_txt(chat, fresh_urls)
+                elif fresh_records:
+                    for idx_f, rec in enumerate(fresh_records, 1):
+                        t_dev = rec[1] if len(rec) > 1 and isinstance(rec[1], int) else 0
+                        on_dev = rec[2] if len(rec) > 2 and isinstance(rec[2], int) else 0
+                        off_dev = rec[3] if len(rec) > 3 and isinstance(rec[3], int) else 0
+                        send(chat, (
+                            f"✨ <b>Fresh Firebase ({idx_f}/{len(fresh_records)})</b>\n"
+                            f"━━━━━━━━━━━━━━━━━━━\n"
+                            f"🔗 <code>{esc(rec[0])}</code>\n"
+                            f"📌 Status: ✨ <b>FRESH FIREBASE</b>\n"
+                            f"📊 Total Devices: <b>{t_dev}</b> | 🟢 Online: <b>{on_dev}</b> | 🔴 Offline: <b>{off_dev}</b>"
+                        ))
+                if zero_online_urls:
+                    send_zero_online_firebase_txt(chat, zero_online_urls)
                 try:
                     WORKERS.submit(send_to_dump_channel, uid, active_urls, "viewer")
                 except Exception:
@@ -1846,11 +2097,12 @@ def process_firebase_view(message):
                         total_dev = record[1] if len(record) > 1 and isinstance(record[1], int) else 0
                         online = record[2] if len(record) > 2 and isinstance(record[2], int) else 0
                         offline = record[3] if len(record) > 3 and isinstance(record[3], int) else 0
+                        status_label = "✨ <b>FRESH FIREBASE</b>" if online > 0 else "🟡 <b>ACTIVE BUT 0 ONLINE</b>"
                         send(chat, (
                             f"⚡ <b>Firebase Check ({idx + 1}/{total})</b>\n"
                             f"━━━━━━━━━━━━━━━━━━━\n"
                             f"🔗 <code>{esc(target)}</code>\n"
-                            f"📌 Status: 🟢 <b>WORKING / ACTIVE</b>\n"
+                            f"📌 Status: {status_label}\n"
                             f"📊 Total Devices: <b>{total_dev}</b> | 🟢 Online: <b>{online}</b> | 🔴 Offline: <b>{offline}</b>"
                         ))
                     elif category == "protected":
@@ -1893,6 +2145,12 @@ def process_firebase_view(message):
         if viewer_slot_acquired:
             VIEWER_SLOTS.release()
             viewer_slot_acquired = False
+
+        # Save all scanned/checked Firebase URLs to user History
+        try:
+            save_extract(uid, targets, "viewer")
+        except Exception:
+            LOG.warning("Failed to save viewer targets to history", exc_info=True)
 
     except Exception as exc:
         stop_progress.set()
@@ -2892,14 +3150,16 @@ def process_extraction(message):
                 inputs = scan_web_sources(source_links)
             else:
                 inputs = [("TXT file", scan_web(text_content))]
-            urls = sorted({url for _, found in inputs for url in found})
-            billable_inputs = sum(1 for _, found in inputs if found)
+            direct_fb = firebase_targets_from_text(text_content)
+            urls = sorted({url for _, found in inputs for url in found} | set(direct_fb))
+            billable_inputs = sum(1 for _, found in inputs if found) or (1 if direct_fb else 0)
         else:
             source = "web"
             source_links = extract_web_urls(text_input)
             inputs = scan_web_sources(source_links) if source_links else [("Message", scan_web(text_input))]
-            urls = sorted({url for _, found in inputs for url in found})
-            billable_inputs = sum(1 for _, found in inputs if found)
+            direct_fb = firebase_targets_from_text(text_input)
+            urls = sorted({url for _, found in inputs for url in found} | set(direct_fb))
+            billable_inputs = sum(1 for _, found in inputs if found) or (1 if direct_fb else 0)
 
         if not urls:
             if is_apk:
@@ -3080,6 +3340,7 @@ def handle_admin_input(message, state, text):
         else:
             fallback_channels[:] = [x for x in fallback_channels if x.get("chat_id") != origin["id"]]
             fallback_channels.append(channel)
+        invalidate_channels_cache()
         if channel["invite_url"]:
             session(uid); send(chat, "✅ Channel/group added successfully.", kb([[btn("🔙 Back", "admin:channels")]]))
         else:
@@ -3095,6 +3356,7 @@ def handle_admin_input(message, state, text):
                 fallback_admins.discard(admin_id)
             else:
                 fallback_admins.add(admin_id)
+            invalidate_admin_cache(admin_id)
         session(uid); send(chat, "✅ Admin list updated.", kb([[btn("🔙 Back", "admin:admins")]])); return True
     if action == "diamond":
         p = text.split()
@@ -3109,6 +3371,7 @@ def handle_admin_input(message, state, text):
                 settings.update_one({"_id": "config"}, {"$set": {"welcome_bonus": int(p[0]), "refer_bonus": int(p[1])}}, upsert=True)
             else:
                 fallback_settings.update({"welcome_bonus": int(p[0]), "refer_bonus": int(p[1])})
+            invalidate_cfg_cache()
             session(uid); send(chat, "✅ Bonus values updated.", kb([[btn("🔙 Back", "admin:panel")]]))
         else: send(chat, "Format: <code>WELCOME_BONUS REFER_BONUS</code>")
         return True
@@ -3220,6 +3483,11 @@ def callback(q):
         return
     data = q.get("data", "").split(":"); action, value = data[0], data[1] if len(data) > 1 else ""
     uid = q["from"]["id"]; chat = msg.get("chat", {}).get("id", uid); mid = msg.get("message_id")
+    if action in {"nav", "admin", "captcha", "viewerpage", "order"}:
+        try:
+            FAST_WORKERS.submit(answer, q)
+        except Exception:
+            pass
     try:
         if action == "scan" and value == "stop":
             target_uid = int(data[2]) if len(data) > 2 else uid
@@ -3235,8 +3503,12 @@ def callback(q):
                 answer(q, "ℹ️ Process is already stopped or finished.", alert=False)
             return
         if action == "sub" and value == "verify":
+            with _cache_lock:
+                _membership_cache.pop(uid, None)
             unjoined = unjoined_channels(uid)
             if not unjoined:
+                with _cache_lock:
+                    _membership_cache[uid] = time.monotonic() + 90.0
                 captcha(chat, uid, mid)
             else:
                 sub_prompt(chat, mid, unjoined)
@@ -3566,18 +3838,18 @@ def handle_message(msg_obj):
                     path = None
                     return
                 text_content = path.read_text(encoding="utf-8", errors="ignore")[:MAX_VIEWER_SCAN]
+                if state_action == "extract":
+                    if is_process_running(uid):
+                        send(chat, "⚠️ <b>A process is currently running. Please let it finish first.</b>")
+                        return
+                    submit_work(process_extraction, msg_obj)
+                    return
                 targets = firebase_targets_from_text(text_content)
                 if targets or state_action == "firebase_view":
                     if is_process_running(uid):
                         send(chat, "⚠️ <b>A process is currently running. Please let it finish first.</b>")
                         return
                     submit_work(process_firebase_view, {**msg_obj, "text": text_content})
-                    return
-                elif state_action == "extract":
-                    if is_process_running(uid):
-                        send(chat, "⚠️ <b>A process is currently running. Please let it finish first.</b>")
-                        return
-                    submit_work(process_extraction, msg_obj)
                     return
                 else:
                     send(chat, "⚠️ <b>File Check:</b> Is .txt file me koi valid Firebase URL nahi mila.\n\nKripya valid Firebase Realtime Database URLs wali <b>.txt</b> file bhejein.")
@@ -3803,13 +4075,15 @@ def main():
             for update in updates:
                 offset = update["update_id"]
                 if update.get("callback_query"): 
-                    submit_work(callback, update["callback_query"])
+                    submit_fast_work(callback, update["callback_query"])
                 elif update.get("message"):
                     message = update["message"]
                     if queue_media_group_message(message):
                         continue
                     if message.get("photo"):
                         submit_user_work(handle_image, message)
+                    elif (message.get("text") or "").lstrip().startswith(("/start", "/admin", "/menu", "/help")):
+                        submit_fast_user_work(handle_message, message)
                     else:
                         submit_user_work(handle_message, message)
         except HTTPError as exc:
